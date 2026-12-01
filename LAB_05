@@ -1,0 +1,155 @@
+import numpy as np
+
+class SolarPVArray:
+    """
+    Simulates a Solar PV array under Partial Shading Conditions (PSC).
+    Creates a Power-Voltage (P-V) curve with multiple local peaks and one global peak.
+    """
+    def __init__(self, v_oc=40.0, i_sc=8.5, shading_patterns=None):
+        self.v_oc = v_oc  # Open-circuit voltage of a single module (V)
+        self.i_sc = i_sc  # Short-circuit current under full sun (A)
+        
+        # Default: 3 series-connected modules with different irradiance levels (1.0 = 1000 W/m^2)
+        if shading_patterns is None:
+            self.irradiance = [1.0, 0.7, 0.4]
+        else:
+            self.irradiance = shading_patterns
+            
+        self.num_modules = len(self.irradiance)
+        self.v_max_total = self.v_oc * self.num_modules
+
+    def get_power(self, voltage):
+        """
+        Calculates output power (Watts) for a given operating voltage.
+        Models bypass diodes activating when a shaded module's current limit is exceeded.
+        """
+        if voltage <= 0 or voltage >= self.v_max_total:
+            return 0.0
+
+        # Sort irradiance levels descending to model bypass diode steps
+        irr_sorted = sorted(self.irradiance, reverse=True)
+        total_power = 0.0
+
+        # Evaluate each substring stage created by bypass diodes
+        for k in range(1, self.num_modules + 1):
+            v_limit = k * self.v_oc
+            if voltage <= v_limit:
+                i_stage = self.i_sc * irr_sorted[k - 1]
+                # Single-diode approximation curve shape
+                v_norm = voltage / v_limit
+                current = i_stage * (1 - np.exp(12 * (v_norm - 1)))
+                power = voltage * max(0.0, current)
+                total_power = max(total_power, power)
+
+        return total_power
+
+
+class GWOMPPTController:
+    """
+    Grey Wolf Optimizer (GWO) for Maximum Power Point Tracking.
+    Finds the optimal operating voltage (or duty cycle) that maximizes PV power.
+    """
+    def __init__(self, pv_system, n_wolves=12, max_iter=50):
+        self.pv = pv_system
+        self.n_wolves = n_wolves
+        self.max_iter = max_iter
+        
+        # Search space bounds: [0V, Total Open-Circuit Voltage]
+        self.lb = 0.0
+        self.ub = pv_system.v_max_total
+
+    def track_mpp(self):
+        # Initialize wolf positions (candidate voltages) evenly + slight randomness
+        wolves = np.linspace(self.lb + 2, self.ub - 2, self.n_wolves)
+        
+        # Alpha, Beta, and Delta represent the top 3 voltage candidates
+        alpha_pos, alpha_score = 0.0, -np.inf
+        beta_pos, beta_score = 0.0, -np.inf
+        delta_pos, delta_score = 0.0, -np.inf
+
+        history = []
+
+        for t in range(self.max_iter):
+            # 1. Evaluate fitness (Power) for each wolf
+            for i in range(self.n_wolves):
+                # Keep wolves within valid voltage bounds
+                wolves[i] = np.clip(wolves[i], self.lb, self.ub)
+                power = self.pv.get_power(wolves[i])
+
+                # Update Alpha, Beta, and Delta leaders
+                if power > alpha_score:
+                    delta_score, delta_pos = beta_score, beta_pos
+                    beta_score, beta_pos = alpha_score, alpha_pos
+                    alpha_score, alpha_pos = power, wolves[i]
+                elif power > beta_score:
+                    delta_score, delta_pos = beta_score, beta_pos
+                    beta_score, beta_pos = power, wolves[i]
+                elif power > delta_score:
+                    delta_score, delta_pos = power, wolves[i]
+
+            history.append((alpha_pos, alpha_score))
+
+            # Parameter 'a' decreases linearly from 2 to 0 (balances exploration & exploitation)
+            a = 2.0 - t * (2.0 / self.max_iter)
+
+            # 2. Update positions of all search agents (wolves)
+            for i in range(self.n_wolves):
+                # Influence from Alpha (best solution)
+                r1, r2 = np.random.rand(), np.random.rand()
+                A1 = 2 * a * r1 - a
+                C1 = 2 * r2
+                D_alpha = abs(C1 * alpha_pos - wolves[i])
+                X1 = alpha_pos - A1 * D_alpha
+
+                # Influence from Beta (2nd best)
+                r1, r2 = np.random.rand(), np.random.rand()
+                A2 = 2 * a * r1 - a
+                C2 = 2 * r2
+                D_beta = abs(C2 * beta_pos - wolves[i])
+                X2 = beta_pos - A2 * D_beta
+
+                # Influence from Delta (3rd best)
+                r1, r2 = np.random.rand(), np.random.rand()
+                A3 = 2 * a * r1 - a
+                C3 = 2 * r2
+                D_delta = abs(C3 * delta_pos - wolves[i])
+                X3 = delta_pos - A3 * D_delta
+
+                # New candidate voltage is the average guidance of top 3 wolves
+                wolves[i] = (X1 + X2 + X3) / 3.0
+
+        return alpha_pos, alpha_score, history
+
+
+# ==========================================
+# Example Usage: Partial Shading Scenario
+# ==========================================
+if __name__ == "__main__":
+    np.random.seed(42)
+
+    # 3 PV panels in series receiving 100%, 70%, and 40% sunlight
+    shading_condition = [1.0, 0.7, 0.4]
+    pv_array = SolarPVArray(v_oc=40.0, i_sc=8.5, shading_patterns=shading_condition)
+
+    # Calculate true theoretical maximum by scanning all voltages (for verification)
+    test_voltages = np.linspace(0, pv_array.v_max_total, 1000)
+    test_powers = [pv_array.get_power(v) for v in test_voltages]
+    true_max_power = max(test_powers)
+    true_opt_voltage = test_voltages[np.argmax(test_powers)]
+
+    # Run Grey Wolf Optimizer MPPT
+    gwo_mppt = GWOMPPTController(pv_system=pv_array, n_wolves=10, max_iter=40)
+    best_v, best_p, tracking_history = gwo_mppt.track_mpp()
+
+    # Print Comparison Results
+    efficiency = (best_p / true_max_power) * 100
+    print("=== Solar PV MPPT using Grey Wolf Optimizer ===")
+    print(f"Shading Irradiance Levels : {shading_condition}")
+    print(f"True Global MPP           : {true_max_power:.2f} W at {true_opt_voltage:.2f} V")
+    print(f"GWO Tracked MPP           : {best_p:.2f} W at {best_v:.2f} V")
+    print(f"Tracking Efficiency       : {efficiency:.2f}%\n")
+
+    print("Convergence Progress (Every 10 Iterations):")
+    for step in range(0, len(tracking_history), 10):
+        v_step, p_step = tracking_history[step]
+        print(f"  Iteration {step:02d} -> Voltage: {v_step:6.2f} V | Power: {p_step:6.2f} W")
