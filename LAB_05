@@ -1,0 +1,194 @@
+import numpy as np
+import math
+
+class HospitalCuckooOptimizer:
+    def __init__(self, departments, resources, demand, weights, n_nests=25, pa=0.25, max_iter=500):
+        """
+        departments: list of department names
+        resources: dict of total available resources {'Doctors': 50, ...}
+        demand: 2D numpy array (num_departments x num_resources) representing ideal needs
+        weights: 1D numpy array representing priority weight of each department
+        n_nests: population size (number of candidate allocation plans)
+        pa: discovery probability (fraction of worst nests abandoned per iteration)
+        max_iter: number of optimization generations
+        """
+        self.departments = departments
+        self.resource_names = list(resources.keys())
+        self.total_resources = np.array(list(resources.values()), dtype=float)
+        self.demand = np.array(demand, dtype=float)
+        self.weights = np.array(weights, dtype=float)
+        
+        self.num_depts = len(departments)
+        self.num_res = len(self.resource_names)
+        self.dim = self.num_depts * self.num_res
+        
+        self.n_nests = n_nests
+        self.pa = pa
+        self.max_iter = max_iter
+
+    def repair_solution(self, vector):
+        """
+        Converts a continuous 1D vector into a valid 2D integer allocation matrix
+        that strictly respects total available hospital resources.
+        """
+        matrix = np.maximum(0, vector.reshape(self.num_depts, self.num_res))
+        
+        for r in range(self.num_res):
+            col_sum = np.sum(matrix[:, r])
+            if col_sum > 0:
+                # Scale allocation proportionally to match total available resource
+                matrix[:, r] = (matrix[:, r] / col_sum) * self.total_resources[r]
+            else:
+                # Distribute equally if all values hit zero
+                matrix[:, r] = self.total_resources[r] / self.num_depts
+                
+        # Round to whole numbers (cannot split a doctor or ventilator)
+        int_matrix = np.floor(matrix).astype(int)
+        
+        # Distribute remaining leftover resources from rounding to highest-need departments
+        for r in range(self.num_res):
+            remainder = int(self.total_resources[r] - np.sum(int_matrix[:, r]))
+            if remainder > 0:
+                fractional_parts = matrix[:, r] - int_matrix[:, r]
+                top_indices = np.argsort(fractional_parts)[::-1][:remainder]
+                int_matrix[top_indices, r] += 1
+                
+        return int_matrix
+
+    def objective_function(self, vector):
+        """
+        Calculates the fitness (cost to minimize).
+        Lower value = better allocation.
+        """
+        alloc = self.repair_solution(vector)
+        
+        # 1. Calculate unmet demand ratio per department
+        # Clip over-allocation so giving excess doesn't artificially boost score
+        effective_alloc = np.minimum(alloc, self.demand)
+        satisfaction_ratio = effective_alloc / np.maximum(self.demand, 1)
+        
+        # Weighted care score (we want to maximize this, so negate it for minimization)
+        care_score = np.sum(self.weights[:, None] * satisfaction_ratio)
+        
+        # 2. Penalty for wasting resources (allocating more than a department needs)
+        waste = np.maximum(0, alloc - self.demand)
+        waste_penalty = 0.05 * np.sum(waste)
+        
+        return -care_score + waste_penalty
+
+    def levy_flight(self, beta=1.5):
+        """Generates step sizes using Mantegna's algorithm for Lévy flights."""
+        sigma_u = (
+            math.gamma(1 + beta) * math.sin(math.pi * beta / 2) /
+            (math.gamma((1 + beta) / 2) * beta * (2 ** ((beta - 1) / 2)))
+        ) ** (1 / beta)
+        
+        u = np.random.normal(0, sigma_u, size=self.dim)
+        v = np.random.normal(0, 1, size=self.dim)
+        step = u / (np.abs(v) ** (1 / beta))
+        return step
+
+    def optimize(self):
+        # Initialize nests randomly
+        nests = np.random.uniform(0, 10, size=(self.n_nests, self.dim))
+        fitness = np.array([self.objective_function(n) for n in nests])
+        
+        best_idx = np.argmin(fitness)
+        best_nest = nests[best_idx].copy()
+        best_fitness = fitness[best_idx]
+
+        for iteration in range(self.max_iter):
+            # 1. Generate new solutions via Lévy flights
+            for i in range(self.n_nests):
+                step_size = 0.1 * self.levy_flight() * (nests[i] - best_nest)
+                new_nest = nests[i] + step_size * np.random.randn(self.dim)
+                new_fitness = self.objective_function(new_nest)
+                
+                # Compare with a randomly chosen nest
+                j = np.random.randint(0, self.n_nests)
+                if new_fitness < fitness[j]:
+                    nests[j] = new_nest
+                    fitness[j] = new_fitness
+
+            # 2. Abandon a fraction (pa) of worst nests and build new ones
+            num_abandon = int(self.pa * self.n_nests)
+            worst_indices = np.argsort(fitness)[::-1][:num_abandon]
+            
+            for idx in worst_indices:
+                # Random walk biased toward good solutions
+                r1, r2 = np.random.randint(0, self.n_nests, size=2)
+                step = np.random.rand() * (nests[r1] - nests[r2])
+                nests[idx] = nests[idx] + step
+                fitness[idx] = self.objective_function(nests[idx])
+
+            # 3. Update global best
+            current_best_idx = np.argmin(fitness)
+            if fitness[current_best_idx] < best_fitness:
+                best_fitness = fitness[current_best_idx]
+                best_nest = nests[current_best_idx].copy()
+
+        optimal_matrix = self.repair_solution(best_nest)
+        return optimal_matrix, -best_fitness
+
+
+# ==========================================
+# Example Usage: Hospital Scenario
+# ==========================================
+if __name__ == "__main__":
+    np.random.seed(42)
+
+    departments = ["Emergency (ER)", "ICU", "Surgery", "General Ward", "Pediatrics"]
+    
+    # Total hospital capacity
+    available_resources = {
+        "Doctors": 45,
+        "Nurses": 120,
+        "Beds": 200,
+        "Ventilators": 30
+    }
+
+    # Current patient demand per department: [Doctors, Nurses, Beds, Ventilators]
+    # Notice total demand exceeds available capacity (e.g., 55 doctors needed vs 45 available)
+    department_demand = [
+        [15, 35, 45, 8],   # Emergency
+        [12, 40, 30, 18],  # ICU
+        [10, 20, 25, 4],   # Surgery
+        [10, 25, 85, 2],   # General Ward
+        [8,  15, 35, 3]    # Pediatrics
+    ]
+
+    # Criticality / Priority weights (Higher = more critical)
+    priority_weights = [0.95, 1.00, 0.85, 0.60, 0.75]
+
+    # Run Optimizer
+    optimizer = HospitalCuckooOptimizer(
+        departments=departments,
+        resources=available_resources,
+        demand=department_demand,
+        weights=priority_weights,
+        n_nests=30,
+        pa=0.25,
+        max_iter=600
+    )
+
+    best_allocation, score = optimizer.optimize()
+
+    # Print Results
+    print(f"Optimization Complete | Weighted Care Score: {score:.2f}\n")
+    header = f"{'Department':<18} | {'Doctors':<10} | {'Nurses':<10} | {'Beds':<10} | {'Ventilators':<12}"
+    print(header)
+    print("-" * len(header))
+    
+    for i, dept in enumerate(departments):
+        row = best_allocation[i]
+        dem = department_demand[i]
+        print(
+            f"{dept:<18} | "
+            f"{row[0]:>2}/{dem[0]:<7} | "
+            f"{row[1]:>3}/{dem[1]:<6} | "
+            f"{row[2]:>3}/{dem[2]:<6} | "
+            f"{row[3]:>2}/{dem[3]:<9}"
+        )
+    print("-" * len(header))
+    totals = np.sum(best_allocation, axis=0)
+    print(f"{'TOTAL ALLOCATED':<18} | {totals[0]:<10} | {totals[1]:<10} | {totals[2]:<10} | {totals[3]:<12}")
