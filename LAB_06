@@ -1,0 +1,93 @@
+
+import numpy as np
+import pandas as pd
+from concurrent.futures import ThreadPoolExecutor
+
+# 1. Define experimental objective
+# Replace this simulation with actual lab measurements.
+
+def lab_experiment(params):
+    temperature, concentration = params
+
+    # Simulated experimental output
+    result = (
+        100
+        - (temperature - 75)**2 * 0.05
+        - (concentration - 0.6)**2 * 80
+    )
+
+    return result
+
+
+# 2. Define parallel cells
+
+def parallel_cell(cell_id, params):
+    output = lab_experiment(params)
+
+    return {
+        "cell": cell_id,
+        "temperature": params[0],
+        "concentration": params[1],
+        "output": output
+    }
+
+
+# 3. Closed-loop optimization
+
+best_result = -float("inf")
+best_parameters = None
+
+for iteration in range(10):
+
+    print("\nIteration:", iteration + 1)
+
+    # Generate experimental conditions
+    candidates = [
+        (
+            np.random.uniform(40, 100),
+            np.random.uniform(0.1, 1.0)
+        )
+        for _ in range(8)
+    ]
+
+    # Execute experiments in parallel
+    with ThreadPoolExecutor(max_workers=4) as executor:
+
+        results = list(
+            executor.map(
+                lambda x: parallel_cell(
+                    x[0], x[1]
+                ),
+                enumerate(candidates, start=1)
+            )
+        )
+
+    # Collect experimental outputs
+    data = pd.DataFrame(results)
+
+    # Find best experimental condition
+    current_best = data.loc[
+        data["output"].idxmax()
+    ]
+
+    if current_best["output"] > best_result:
+        best_result = current_best["output"]
+
+        best_parameters = (
+            current_best["temperature"],
+            current_best["concentration"]
+        )
+
+    print(data)
+
+    print("Best output:", best_result)
+    print("Best parameters:", best_parameters)
+
+
+# 4. Final output
+
+print("\nOPTIMIZATION COMPLETED")
+
+print("Optimal temperature:", best_parameters[0])
+print("Optimal concentration:", best_parameters[1])
+print("Maximum predicted output:", best_result)
